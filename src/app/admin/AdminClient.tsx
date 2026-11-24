@@ -732,6 +732,10 @@ export function AdminClient({
       console.error('[admin] trip status failed:', error.message);
       showNotification(`Failed to update trip status: ${error.message}`);
     } else {
+      // The DB trigger deletes all bookings on a cancelled trip; mirror it locally.
+      if (status === 'cancelled') {
+        setBookings((prev) => prev.filter((b) => b.trip_id !== tripId));
+      }
       showNotification(`Trip marked as ${status}`);
     }
   }
@@ -1370,7 +1374,11 @@ export function AdminClient({
                               Complete
                             </button>
                             <button
-                              onClick={() => handleUpdateTripStatus(t.id, 'cancelled')}
+                              onClick={() => {
+                                if (window.confirm('Cancel this trip? All of its bookings (pending, approved and rejected) will be permanently deleted.')) {
+                                  handleUpdateTripStatus(t.id, 'cancelled');
+                                }
+                              }}
                               className="px-2.5 py-1 rounded text-xs bg-rose-500/20 text-rose-400 hover:bg-rose-500/30"
                             >
                               Cancel
