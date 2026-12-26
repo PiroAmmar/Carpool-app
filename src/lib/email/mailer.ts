@@ -27,4 +27,15 @@ export async function sendEmail(params: { to?: string; bcc?: string[]; subject: 
   }
 }
 
+/** Checks the Gmail login without sending anything. */
+export async function verifyEmail() {
+  try {
+    await transporter.verify();
+    return { error: null };
+  } catch (err: unknown) {
+    const message = err instanceof Error ? err.message : 'Unknown SMTP error';
+    return { error: { message } };
+  }
+}
+
 export const ADMIN_EMAIL = process.env.ADMIN_EMAIL || 'ammarcarpool@gmail.com';

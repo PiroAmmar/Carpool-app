@@ -42,8 +42,7 @@ export async function POST(req: Request) {
       tripTime: formattedTime,
     });
 
-    // Push to admin if they have an active subscription (installed PWA + opted in),
-    // falling back to email otherwise — same pattern as passenger notifications.
+    // Push and email the admin — same pattern as passenger notifications.
     const supabase = createAdminClient();
     const { data: admin } = await supabase
       .from('users')
@@ -52,7 +51,8 @@ export async function POST(req: Request) {
       .maybeSingle();
 
     if (admin?.id) {
-      const result = await notifyUser({
+      // `issues` holds raw SMTP/DB errors: logged by notifyUser, not for passengers.
+      const { pushed, emailed } = await notifyUser({
         userId: admin.id,
         userEmail: admin.email || ADMIN_EMAIL,
         title: 'New seat request',
@@ -62,11 +62,11 @@ export async function POST(req: Request) {
         emailSubject: subject,
         emailHtml: html,
       });
-      if (!result.pushed && !result.emailed) {
+      if (!pushed && !emailed) {
         console.error('[notify/booking] admin received nothing — push and email both failed');
-        return NextResponse.json({ ok: false, ...result }, { status: 502 });
+        return NextResponse.json({ ok: false, pushed, emailed }, { status: 502 });
       }
-      return NextResponse.json({ ok: true, ...result });
+      return NextResponse.json({ ok: true, pushed, emailed });
     }
 
     // No admin row found — fall back to the static admin inbox.

@@ -86,6 +86,10 @@ self.addEventListener("push", (event) => {
       icon: "/icon-192.png",
       badge: "/badge.png",
       tag,
+      // Without renotify, Android silently replaces a notification that has the
+      // same tag. It throws if set without a tag.
+      renotify: Boolean(tag),
+      vibrate: [200, 100, 200],
       data: { url },
     })
   );
