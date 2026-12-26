@@ -74,7 +74,8 @@ It replaces chaotic, high-friction WhatsApp message threads with a centralized t
 - **Payment Reconciliation Ledger**: Admin dashboard tracks cumulative revenue, unpaid arrears, and individual passenger payment statuses (`pending`, `paid`, `waived`).
 
 ### 🔔 Smart Dual-Channel Notification Engine
-- **Push-First with Email Fallback**: When an event occurs (New Booking, Approval, Rejection, Trip Announcement), the system checks if the recipient has an active Web Push subscription. If subscribed, it delivers an instant PWA push; otherwise, it automatically falls back to transactional email via Gmail SMTP (Nodemailer).
+- **Push and Email Together**: When an event occurs (New Booking, Approval, Rejection, Trip Announcement), the recipient gets an instant PWA push on every subscribed device and a transactional email via Gmail SMTP (Nodemailer). Email doesn't depend on push failing, because a push can be accepted by the push service and still be hidden by the phone.
+- **Delivery Health Banner**: The admin page checks the Gmail login, VAPID keys, and Supabase service key on load, and shows any delivery failures.
 - **Vercel Daily Digest Cron**: Daily scheduled automated cron (`/api/cron/digest` at 19:00 UTC) notifying the admin of all outstanding pending requests before the next morning's commute.
 - **Frictionless WhatsApp Link**: Quick-action modal with direct `wa.me` deep links to the admin's personal number for immediate ad-hoc communication.
 
@@ -142,7 +143,7 @@ flowchart TD
     APIRoutes --> NotifyPipeline
     NotifyPipeline -->|Push Payload| WebPushService
     WebPushService --> SW
-    NotifyPipeline -->|SMTP Fallback| GmailSMTP
+    NotifyPipeline -->|SMTP Email| GmailSMTP
     GmailSMTP -->|Email Delivery| Client
 
     VercelCron -->|Daily Trigger| APIRoutes
@@ -201,7 +202,7 @@ carpool/
 │   │   ├── admin.ts            # Admin identity verification utilities
 │   │   ├── bookings/           # Booking payload validators
 │   │   ├── email/              # Nodemailer transporter & responsive HTML templates
-│   │   ├── notify/             # Smart notification dispatcher (Push -> Email fallback)
+│   │   ├── notify/             # Smart notification dispatcher (Push + Email)
 │   │   ├── push/               # VAPID-configured Web Push client
 │   │   ├── rates.ts            # Hierarchical rate resolution logic
 │   │   ├── supabase/           # Supabase browser, server, and admin clients
@@ -230,18 +231,14 @@ sequenceDiagram
 
     Admin->>API: Trigger Action (e.g. Booking Approved)
     API->>DB: Query push_subscriptions for Recipient User ID
-    alt Subscription exists & active
-        API->>WP: Send VAPID Encrypted Push Payload
+    par Push
+        API->>WP: Send VAPID Encrypted Push Payload to each device
         WP->>Client: Display Native Push Notification
-        alt Push successful
-            Note over API: Notification Complete
-        else Stale Subscription (404/410 Gone)
-            API->>DB: Prune Stale Subscription ID
-            API->>SMTP: Fallback to Transactional HTML Email
-            SMTP->>Client: Deliver Email to Inbox
+        opt Expired Subscription (404/410 Gone)
+            API->>DB: Prune Expired Subscription ID
         end
-    else No Push Subscription
-        API->>SMTP: Send Transactional HTML Email directly
+    and Email
+        API->>SMTP: Send Transactional HTML Email
         SMTP->>Client: Deliver Email to Inbox
     end
 ```

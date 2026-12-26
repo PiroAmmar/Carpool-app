@@ -291,6 +291,7 @@ export function AdminClient({
   });
 
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
+  const [deliveryIssues, setDeliveryIssues] = useState<string[]>([]);
   const supabase = useMemo(() => createClient(), []);
 
   const activeTrip = useMemo(
@@ -467,6 +468,19 @@ export function AdminClient({
     };
   }, [supabase, fetchLatestData]);
 
+  useEffect(() => {
+    let mounted = true;
+    fetch('/api/admin/notify-health')
+      .then((res) => (res.ok ? res.json() : null))
+      .then((json) => {
+        if (mounted && json?.issues?.length) setDeliveryIssues(json.issues);
+      })
+      .catch((err) => console.error('[notify] health check failed:', err));
+    return () => {
+      mounted = false;
+    };
+  }, []);
+
   async function handleCopyShareMessage(trip: Trip) {
     const route = routes.find((r) => r.id === trip.route_id);
     const bookedCount = bookings.filter(
@@ -488,6 +502,24 @@ export function AdminClient({
       showNotification('WhatsApp message copied to clipboard');
     } catch {
       showNotification('Failed to copy — clipboard access denied');
+    }
+  }
+
+  // Notifications are sent after the action is saved, so failures are reported
+  // in a banner that stays until dismissed rather than in the 3s toast.
+  async function sendNotification(path: string, payload: Record<string, unknown>) {
+    try {
+      const res = await fetch(path, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok) setDeliveryIssues([json.error ?? `Notification failed (${res.status})`]);
+      else if (json.issues?.length) setDeliveryIssues(json.issues);
+    } catch (err) {
+      console.error(`[notify] ${path} failed:`, err);
+      setDeliveryIssues(['Notification failed: could not reach the server']);
     }
   }
 
@@ -542,20 +574,16 @@ export function AdminClient({
     const ctx = getBookingRecipient(booking);
     if (!ctx) return;
 
-    fetch('/api/notify/approval', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        userId: ctx.passenger.id,
-        passengerName: ctx.passengerName,
-        passengerEmail: ctx.passenger.email,
-        approvedTime: submission.approved_time ?? null,
-        adminMessage: submission.admin_message ?? null,
-        tripDate: ctx.trip.trip_date,
-        pickupLocation: booking.pickup_location,
-        dropoffLocation: booking.dropoff_location,
-      }),
-    }).catch((err) => console.error('[notify] approval notify failed:', err));
+    void sendNotification('/api/notify/approval', {
+      userId: ctx.passenger.id,
+      passengerName: ctx.passengerName,
+      passengerEmail: ctx.passenger.email,
+      approvedTime: submission.approved_time ?? null,
+      adminMessage: submission.admin_message ?? null,
+      tripDate: ctx.trip.trip_date,
+      pickupLocation: booking.pickup_location,
+      dropoffLocation: booking.dropoff_location,
+    });
   }
 
   // Fire-and-forget — rejection already committed, email failure shouldn't block the UI.
@@ -563,17 +591,13 @@ export function AdminClient({
     const ctx = getBookingRecipient(booking);
     if (!ctx) return;
 
-    fetch('/api/notify/rejection', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        userId: ctx.passenger.id,
-        passengerName: ctx.passengerName,
-        passengerEmail: ctx.passenger.email,
-        tripDate: ctx.trip.trip_date,
-        seatNumber: booking.seat_number,
-      }),
-    }).catch((err) => console.error('[notify] rejection notify failed:', err));
+    void sendNotification('/api/notify/rejection', {
+      userId: ctx.passenger.id,
+      passengerName: ctx.passengerName,
+      passengerEmail: ctx.passenger.email,
+      tripDate: ctx.trip.trip_date,
+      seatNumber: booking.seat_number,
+    });
   }
 
   const PAYMENT_STATUS_CYCLE: Record<Booking['payment_status'], Booking['payment_status']> = {
@@ -732,6 +756,10 @@ export function AdminClient({
       console.error('[admin] trip status failed:', error.message);
       showNotification(`Failed to update trip status: ${error.message}`);
     } else {
+      // The DB trigger deletes all bookings on a cancelled trip; mirror it locally.
+      if (status === 'cancelled') {
+        setBookings((prev) => prev.filter((b) => b.trip_id !== tripId));
+      }
       showNotification(`Trip marked as ${status}`);
     }
   }
@@ -803,15 +831,11 @@ export function AdminClient({
     const category = categoryOf(trip.direction);
     const categoryLabel = category === 'campus_to_home' ? 'Campus to Home' : 'Home to Campus';
 
-    fetch('/api/notify/trip-created', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        tripDate: trip.trip_date,
-        tripTime: trip.trip_time,
-        category: categoryLabel,
-      }),
-    }).catch((err) => console.error('[notify] trip-created notify failed:', err));
+    void sendNotification('/api/notify/trip-created', {
+      tripDate: trip.trip_date,
+      tripTime: trip.trip_time,
+      category: categoryLabel,
+    });
   }
 
   /* ── Route Preset Handlers ─────────────────────────────── */
@@ -975,6 +999,26 @@ export function AdminClient({
           </motion.div>
         )}
       </AnimatePresence>
+
+      {deliveryIssues.length > 0 && (
+        <div
+          role="alert"
+          className="mb-4 flex items-start justify-between gap-3 rounded-lg border border-accent-red/40 bg-accent-red/10 px-4 py-3 text-xs text-warmwhite"
+        >
+          <div className="min-w-0 space-y-1">
+            <p className="font-semibold">Some notifications aren&apos;t being delivered</p>
+            {deliveryIssues.map((issue) => (
+              <p key={issue} className="break-words text-chrome">{issue}</p>
+            ))}
+          </div>
+          <button
+            onClick={() => setDeliveryIssues([])}
+            className="shrink-0 font-medium text-accent-red"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
 
       {/* Navigation Tabs */}
       <div className="flex items-center gap-1 overflow-x-auto pb-2 mb-6 border-b border-chrome/10 custom-scrollbar">
@@ -1370,7 +1414,11 @@ export function AdminClient({
                               Complete
                             </button>
                             <button
-                              onClick={() => handleUpdateTripStatus(t.id, 'cancelled')}
+                              onClick={() => {
+                                if (window.confirm('Cancel this trip? All of its bookings (pending, approved and rejected) will be permanently deleted.')) {
+                                  handleUpdateTripStatus(t.id, 'cancelled');
+                                }
+                              }}
                               className="px-2.5 py-1 rounded text-xs bg-rose-500/20 text-rose-400 hover:bg-rose-500/30"
                             >
                               Cancel

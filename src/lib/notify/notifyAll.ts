@@ -2,6 +2,89 @@ import { createAdminClient } from '@/lib/supabase/admin';
 import { getWebPush } from '@/lib/push/webpush';
 import { sendEmail } from '@/lib/email/mailer';
 
+interface PushPayload {
+  title: string;
+  body: string;
+  url: string;
+  tag?: string;
+}
+
+interface SubscriptionRow {
+  id: string;
+  endpoint: string;
+  p256dh: string;
+  auth: string;
+}
+
+// 'high' lets Android wake a dozing phone; the default ('normal') may be held
+// until the device is next used. Alerts older than a day are no longer useful.
+const PUSH_OPTIONS = { urgency: 'high', TTL: 24 * 60 * 60 } as const;
+
+function errorMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+/** Push to every device registered to these users. Never throws. */
+async function pushToUsers(userIds: string[], payload: PushPayload) {
+  const supabase = createAdminClient();
+  const { data, error } = await supabase
+    .from('push_subscriptions')
+    .select('id, endpoint, p256dh, auth')
+    .in('user_id', userIds);
+
+  if (error) {
+    console.error('[notify] could not load push subscriptions:', error.message);
+    return { pushed: 0, issues: [`Could not load push subscriptions: ${error.message}`] };
+  }
+
+  const subs = (data ?? []) as SubscriptionRow[];
+  if (!subs.length) return { pushed: 0, issues: [] };
+
+  let webpush: ReturnType<typeof getWebPush>;
+  try {
+    webpush = getWebPush();
+  } catch (err) {
+    console.error('[notify] push not configured:', errorMessage(err));
+    return { pushed: 0, issues: [`Push is not configured: ${errorMessage(err)}`] };
+  }
+
+  const serialized = JSON.stringify(payload);
+  const results = await Promise.allSettled(
+    subs.map((sub) =>
+      webpush.sendNotification(
+        { endpoint: sub.endpoint, keys: { p256dh: sub.p256dh, auth: sub.auth } },
+        serialized,
+        PUSH_OPTIONS
+      )
+    )
+  );
+
+  const goneIds: string[] = [];
+  const issues: string[] = [];
+  let pushed = 0;
+
+  results.forEach((res, i) => {
+    if (res.status === 'fulfilled') {
+      pushed++;
+      return;
+    }
+    const statusCode = res.reason instanceof webpush.WebPushError ? res.reason.statusCode : undefined;
+    console.error(`[notify] push failed for sub ${subs[i].id} (${statusCode ?? 'no status'}):`, errorMessage(res.reason));
+
+    // Only 404/410 mean the subscription is gone for good. Anything else
+    // (timeouts, 429, 5xx) may be temporary, so the device stays registered.
+    if (statusCode === 404 || statusCode === 410) goneIds.push(subs[i].id);
+    else issues.push(`Push failed: ${statusCode ? `push service returned ${statusCode}` : errorMessage(res.reason)}`);
+  });
+
+  if (goneIds.length) {
+    const { error: deleteError } = await supabase.from('push_subscriptions').delete().in('id', goneIds);
+    if (deleteError) console.error('[notify] could not remove expired subscriptions:', deleteError.message);
+  }
+
+  return { pushed, issues: [...new Set(issues)] };
+}
+
 interface NotifyUserParams {
   userId: string;
   userEmail: string;
@@ -13,69 +96,26 @@ interface NotifyUserParams {
   emailHtml: string;
 }
 
-interface SubscriptionKeys {
-  endpoint: string;
-  p256dh: string;
-  auth: string;
-}
-
-async function sendPushPayload(
-  subs: SubscriptionKeys[],
-  payload: { title: string; body: string; url?: string; tag?: string }
-) {
-  const webpush = getWebPush();
-  const serialized = JSON.stringify(payload);
-  return Promise.allSettled(
-    subs.map((sub) =>
-      webpush.sendNotification(
-        { endpoint: sub.endpoint, keys: { p256dh: sub.p256dh, auth: sub.auth } },
-        serialized
-      )
-    )
-  );
-}
-
 /**
- * Single-recipient version — push if they have a live subscription,
- * personalized email otherwise. Used for approval/rejection where the
- * message is specific to one person (unlike notifyAll's BCC broadcast).
+ * Single-recipient version, sent by push and email together. The push service
+ * accepting a message doesn't mean the phone displayed it (notifications can be
+ * blocked at OS level), so email is not conditional on push failing.
  */
 export async function notifyUser(params: NotifyUserParams) {
   const { userId, userEmail, title, body, url = '/dashboard', tag, emailSubject, emailHtml } = params;
-  const supabase = createAdminClient();
 
-  const { data: subs } = await supabase
-    .from('push_subscriptions')
-    .select('id, endpoint, p256dh, auth')
-    .eq('user_id', userId);
+  const [push, email] = await Promise.all([
+    pushToUsers([userId], { title, body, url, tag }),
+    sendEmail({ to: userEmail, subject: emailSubject, html: emailHtml }),
+  ]);
 
-  if (subs?.length) {
-    try {
-      const results = await sendPushPayload(subs, { title, body, url, tag });
-      const succeeded = results.some((r) => r.status === 'fulfilled');
-      const staleIds = subs.filter((_, i) => results[i].status === 'rejected').map((s) => s.id);
-      if (staleIds.length) {
-        results.forEach((r, i) => {
-          if (r.status === 'rejected') {
-            console.error(`[notify] push send failed for sub ${subs[i].id}:`, r.reason);
-          }
-        });
-        await supabase.from('push_subscriptions').delete().in('id', staleIds);
-      }
-
-      if (succeeded) return { pushed: true, emailed: false };
-      console.error(`[notify] all push sends failed for user ${userId}, falling back to email`);
-    } catch (err) {
-      // VAPID not configured (or other setup error) — fall through to email.
-      console.error(`[notify] push send threw for user ${userId}:`, err instanceof Error ? err.message : err);
-    }
-  } else {
-    console.error(`[notify] no push subscription for user ${userId}, using email`);
+  const issues = [...push.issues];
+  if (email.error) {
+    console.error(`[notify] email failed for user ${userId}:`, email.error.message);
+    issues.push(`Email failed: ${email.error.message}`);
   }
 
-  const { error } = await sendEmail({ to: userEmail, subject: emailSubject, html: emailHtml });
-  if (error) console.error(`[notify] email fallback failed for user ${userId}:`, error.message);
-  return { pushed: false, emailed: !error };
+  return { pushed: push.pushed > 0, emailed: !email.error, issues };
 }
 
 interface NotifyAllParams {
@@ -85,16 +125,11 @@ interface NotifyAllParams {
   tag?: string;
   emailSubject: string;
   emailHtml: string;
-  /** Restrict to specific user ids (e.g. only the one passenger for an approval). Omit to notify every passenger. */
+  /** Restrict to specific user ids. Omit to notify every passenger. */
   userIds?: string[];
 }
 
-/**
- * Push-if-subscribed, email-fallback fan-out. One row in push_subscriptions
- * that fails (expired/unregistered) drops that row and falls through to
- * email for that user on the *next* call — not retried same-call, keeps
- * this fast for a 10-15 person group.
- */
+/** Broadcast to passengers by push and BCC email together (see notifyUser). */
 export async function notifyAll(params: NotifyAllParams) {
   const { title, body, url = '/dashboard', tag, emailSubject, emailHtml, userIds } = params;
   const supabase = createAdminClient();
@@ -103,59 +138,23 @@ export async function notifyAll(params: NotifyAllParams) {
   if (userIds?.length) userQuery = userQuery.in('id', userIds);
   const { data: users, error: usersError } = await userQuery;
 
-  if (usersError || !users?.length) {
-    return { pushed: 0, emailed: 0, error: usersError?.message };
+  if (usersError) {
+    console.error('[notify] could not load passengers:', usersError.message);
+    return { pushed: 0, emailed: 0, issues: [`Could not load passengers: ${usersError.message}`] };
+  }
+  if (!users?.length) return { pushed: 0, emailed: 0, issues: [] };
+
+  const bcc = [...new Set(users.map((u) => u.email).filter(Boolean))];
+  const [push, email] = await Promise.all([
+    pushToUsers(users.map((u) => u.id), { title, body, url, tag }),
+    bcc.length ? sendEmail({ bcc, subject: emailSubject, html: emailHtml }) : { error: null },
+  ]);
+
+  const issues = [...push.issues];
+  if (email.error) {
+    console.error('[notify] broadcast email failed:', email.error.message);
+    issues.push(`Email failed: ${email.error.message}`);
   }
 
-  const { data: subs } = await supabase
-    .from('push_subscriptions')
-    .select('id, user_id, endpoint, p256dh, auth')
-    .in('user_id', users.map((u) => u.id));
-
-  const subscribedUserIds = new Set((subs ?? []).map((s) => s.user_id));
-  const emailFallback = users.filter((u) => !subscribedUserIds.has(u.id));
-
-  let pushed = 0;
-  const staleSubIds: string[] = [];
-
-  if (subs?.length) {
-    let results;
-    try {
-      results = await sendPushPayload(subs, { title, body, url, tag });
-    } catch (err) {
-      // VAPID keys not configured — everyone falls back to email this call.
-      console.error('[notify] notifyAll push send threw:', err instanceof Error ? err.message : err);
-      emailFallback.push(...users.filter((u) => subscribedUserIds.has(u.id)));
-    }
-
-    if (results) {
-      results.forEach((res, i) => {
-        if (res.status === 'fulfilled') {
-          pushed++;
-        } else {
-          // 404/410 = subscription gone (browser data cleared, uninstalled, etc).
-          console.error(`[notify] notifyAll push send failed for sub ${subs[i].id}:`, res.reason);
-          staleSubIds.push(subs[i].id);
-          const user = users.find((u) => u.id === subs[i].user_id);
-          if (user) emailFallback.push(user);
-        }
-      });
-
-      if (staleSubIds.length) {
-        await supabase.from('push_subscriptions').delete().in('id', staleSubIds);
-      }
-    }
-  }
-
-  let emailed = 0;
-  if (emailFallback.length) {
-    const bcc = [...new Set(emailFallback.map((u) => u.email).filter(Boolean))];
-    if (bcc.length) {
-      const { error } = await sendEmail({ bcc, subject: emailSubject, html: emailHtml });
-      if (!error) emailed = bcc.length;
-      else console.error('[notify] notifyAll email fallback failed:', error.message);
-    }
-  }
-
-  return { pushed, emailed };
+  return { pushed: push.pushed, emailed: email.error ? 0 : bcc.length, issues };
 }
